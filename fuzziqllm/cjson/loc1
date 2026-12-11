@@ -631,14 +631,19 @@ stage_bundle() {
         printf 'DRIVERS=('; printf ' %q' "${DRIVERS[@]}"; printf ' )\n'
     } > "$JOB_DIR/job.env"
 
-    # Selected environment from the dojo shell (never OUT/SRC or *_OPTIONS,
-    # which contain local paths).
+    # Runtime environment that `. /usr/local/sbin/e` sets up for run_fuzzer
+    # (RUN_FUZZER_MODE, FUZZER_ARGS, *_OPTIONS, FUZZING_*, ...). run_fuzzer runs
+    # with `set -u`, so every variable it reads must be present on SOL. Build-time
+    # and path variables (OUT, SRC, WORK, PATH, CFLAGS, ...) are deliberately left out.
     : > "$JOB_DIR/run.env"
     local v
-    for v in SANITIZER FUZZING_ENGINE ARCHITECTURE FUZZING_LANGUAGE; do
-        if [ -n "${!v+x}" ]; then
-            printf 'export %s=%q\n' "$v" "${!v}" >> "$JOB_DIR/run.env"
-        fi
+    for v in $(compgen -e); do
+        case "$v" in
+            *JAVA*|*PYTHON*|*PATH*) continue ;;
+            RUN_FUZZER_*|FUZZER_*|FUZZING_*|*_OPTIONS|AFL_*|ARCHITECTURE|arch|SANITIZER)
+                printf 'export %s=%q\n' "$v" "${!v}" >> "$JOB_DIR/run.env"
+                ;;
+        esac
     done
 
     write_job_script
