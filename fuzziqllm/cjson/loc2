@@ -1,0 +1,824 @@
+#!/bin/bash
+###############################################################################
+# loc2 - retrieve a job submitted by loc1 from ASU SOL, then finish the
+# pipeline locally (coverage, llvm-cov merge, LOC report, announce, flag).
+#
+# Usage: loc2 [-w|--wait] [--clean] [JOB_ID | JOB_TAG]
+#
+#   (no argument)  the most recent loc1 job
+#   -w, --wait     block until the SOL job reaches a final state
+#   --clean        delete the remote job directory after a successful fetch
+#
+# Run it from the same dojo container that ran loc1: it relies on /out holding
+# the coverage build that loc1 left behind (it rebuilds it if that marker is
+# missing).
+###############################################################################
+
+JOB_ROOT="${JOB_ROOT:-/home/hacker/.sol-jobs}"
+BUILD_KEY='jc#Jp504xXGDrVH'
+SOL_POLL="${SOL_POLL:-30}"
+LOCK=/tmp/.loc1.lock
+
+COMBINED_PROFDATA="/tmp/combined-coverage.profdata"
+COMBINED_COVERAGE_JSON="/tmp/combined-coverage.json"
+CALLTREE_BITMAP_SCRIPT="/usr/local/sbin/calltree_bmp.py"
+CALLTREE_BITMAP_CELLS=600
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat >&2 <<'USAGE'
+Usage: loc2 [-w|--wait] [--clean] [JOB_ID | JOB_TAG]
+
+Fetches the corpora, crashes and stats of a SOL job submitted by loc1, then runs
+coverage, the llvm-cov merge, the LOC report, announce and the flag check.
+Default job: the most recent loc1 submission.
+USAGE
+    exit 1
+}
+
+###############################################################################
+# Arguments
+###############################################################################
+
+WAIT=0
+CLEAN_REMOTE=0
+JOB_REF=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -w|--wait) WAIT=1 ;;
+        --clean)   CLEAN_REMOTE=1 ;;
+        -h|--help) usage ;;
+        -*)        echo "Unknown option: $1" >&2; usage ;;
+        *)         JOB_REF=$1 ;;
+    esac
+    shift
+done
+
+mkdir -p /tmp
+chmod 1777 /tmp 2>/dev/null || true
+export TMPDIR=/tmp
+
+if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then
+    die "loc1 is still running (pid $(cat "$LOCK")); wait for it to finish first"
+fi
+
+###############################################################################
+# Locate the job
+###############################################################################
+
+if [ -z "$JOB_REF" ]; then
+    JOB_DIR=$(readlink -f "$JOB_ROOT/latest" 2>/dev/null)
+elif [[ "$JOB_REF" =~ ^[0-9]+$ ]]; then
+    META=$(grep -l -x "SLURM_JOB_ID=$JOB_REF" "$JOB_ROOT"/*/meta.env 2>/dev/null | head -n1)
+    JOB_DIR=${META:+$(dirname "$META")}
+elif [ -d "$JOB_ROOT/$JOB_REF" ]; then
+    JOB_DIR="$JOB_ROOT/$JOB_REF"
+elif [ -d "$JOB_REF" ]; then
+    JOB_DIR=$(readlink -f "$JOB_REF")
+fi
+
+if [ -z "$JOB_DIR" ] || [ ! -f "$JOB_DIR/meta.env" ]; then
+    die "no submitted loc1 job found${JOB_REF:+ for '$JOB_REF'} under $JOB_ROOT"
+fi
+
+SOL_HOST_OVERRIDE="${SOL_HOST:-}"
+SOL_KEY_OVERRIDE="${SOL_KEY:-}"
+. "$JOB_DIR/meta.env"
+SOL_HOST="${SOL_HOST_OVERRIDE:-$JOB_SOL_HOST}"
+SOL_KEY="${SOL_KEY_OVERRIDE:-$JOB_SOL_KEY}"
+
+SSH_OPTS=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20
+          -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -i "$SOL_KEY")
+sol() { ssh "${SSH_OPTS[@]}" "$SOL_HOST" "$@"; }
+
+RDIR_Q=$(printf '%q' "$REMOTE_JOB_DIR")
+NUM_DRIVERS=${#DRIVERS[@]}
+
+echo "Job:        $SLURM_JOB_ID ($JOB_TAG)"
+echo "Submitted:  $SUBMITTED_AT  [$SOL_PARTITION/$SOL_QOS, $SOL_CPUS cpus]"
+echo "Drivers:    $NUM_DRIVERS, ${FUZZ_TIME}s each"
+
+###############################################################################
+# Wait for / inspect the SOL job
+###############################################################################
+
+job_state() {
+    local st
+    st=$(sol "squeue -h -j $SLURM_JOB_ID -o %T 2>/dev/null | head -n1") || return 1
+    if [ -z "$st" ]; then
+        st=$(sol "sacct -j $SLURM_JOB_ID -X -n -P -o State 2>/dev/null | head -n1") || return 1
+    fi
+    st=${st%% *}                      # "CANCELLED by 1234" -> CANCELLED
+    echo "${st:-UNKNOWN}"
+}
+
+while :; do
+    STATE=$(job_state) || die "cannot query SOL (ssh failed)"
+
+    if [ "$STATE" = "UNKNOWN" ] && sol "test -f $RDIR_Q/DONE"; then
+        STATE=COMPLETED               # accounting has not caught up, runner finished
+    fi
+
+    case "$STATE" in
+        PENDING|RUNNING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STAGE_OUT)
+            if (( WAIT == 1 )); then
+                echo "  $(date +%T)  job $SLURM_JOB_ID is $STATE; checking again in ${SOL_POLL}s..."
+                sleep "$SOL_POLL"
+                continue
+            fi
+            echo "Job $SLURM_JOB_ID is still $STATE."
+            sol "squeue -j $SLURM_JOB_ID -o '%T  elapsed=%M  left=%L  nodes=%N  reason=%r' 2>/dev/null"
+            echo "Run 'loc2 --wait $SLURM_JOB_ID' to block until it finishes."
+            exit 2
+            ;;
+        COMPLETED)
+            break
+            ;;
+        *)
+            echo "WARNING: job $SLURM_JOB_ID ended in state $STATE; retrieving whatever it produced."
+            break
+            ;;
+    esac
+done
+
+echo "Job $SLURM_JOB_ID state: $STATE"
+
+###############################################################################
+# Retrieve corpora, artifacts, stats and Slurm logs
+###############################################################################
+
+RESULTS_DIR="$JOB_DIR/results"
+rm -rf "$RESULTS_DIR"
+mkdir -p "$RESULTS_DIR"
+
+echo "Fetching results from $SOL_HOST:$REMOTE_JOB_DIR ..."
+(
+    set -o pipefail
+    sol "cd $RDIR_Q && tar --ignore-failed-read -czf - \
+            corpus stats results.tsv DONE slurm-*.out slurm-*.err \
+            out/crash-* out/slow-* out/oom-* out/leak-* out/timeout-* 2>/dev/null" \
+        | tar -C "$RESULTS_DIR" -xzf -
+) || die "failed to download results from SOL"
+
+echo "  corpora: $(find "$RESULTS_DIR/corpus" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) driver(s), $(du -sh "$RESULTS_DIR/corpus" 2>/dev/null | cut -f1)"
+
+if [ "$STATE" != "COMPLETED" ]; then
+    for f in "$RESULTS_DIR"/slurm-*.err; do
+        [ -s "$f" ] || continue
+        echo "--- tail of $(basename "$f") ---"
+        tail -n 15 "$f"
+    done
+fi
+
+###############################################################################
+# Environment setup
+###############################################################################
+
+set --
+. /usr/local/sbin/e
+if [ "$?" -gt 0 ]; then
+    exit 1
+fi
+
+###############################################################################
+# Make sure /out holds the coverage build for this source state
+###############################################################################
+
+if [ -f /out/.loc1-coverage-ready ]; then
+    READY_HASH=$(cat /out/.loc1-coverage-ready 2>/dev/null)
+    if [ -n "$SOURCE_HASH" ] && [ "$READY_HASH" != "$SOURCE_HASH" ]; then
+        echo "WARNING: /out holds a coverage build of a different source state than this job's."
+        echo "         The corpus will still be replayed, but coverage reflects the newer build."
+    fi
+else
+    echo "WARNING: /out is not marked as a finished coverage build; rebuilding it."
+
+    cp /usr/local/lib/x86_64-unknown-linux-gnu/libc++.bk \
+       /usr/local/lib/x86_64-unknown-linux-gnu/libc++.a 2>/dev/null
+    cp /usr/local/lib/x86_64-unknown-linux-gnu/libc++experimental.bk \
+       /usr/local/lib/x86_64-unknown-linux-gnu/libc++experimental.a 2>/dev/null
+
+    rm -f /tmp/build.lck
+    /challenge/build coverage "$BUILD_KEY"
+    if [ "$?" -gt 0 ]; then
+        die "Coverage build error, exiting"
+    fi
+    printf '%s\n' "$SOURCE_HASH" > /out/.loc1-coverage-ready
+fi
+
+###############################################################################
+# Move generated corpora into /corpus.
+# If none was generated, create an empty corpus so coverage can still run.
+###############################################################################
+
+mkdir -p /corpus
+
+for driver in "${DRIVERS[@]}"; do
+    rm -rf "/corpus/$driver"
+
+    if [ -d "$RESULTS_DIR/corpus/$driver" ]; then
+        mv "$RESULTS_DIR/corpus/$driver" "/corpus/$driver"
+    else
+        echo "Warning: no generated corpus directory found for $driver."
+        echo "Creating an empty corpus so coverage can still run."
+        mkdir -p "/corpus/$driver"
+    fi
+done
+
+###############################################################################
+# Bring crash/slow/oom/leak/timeout artifacts back into /out so the crash
+# notification further down sees them.
+###############################################################################
+
+for f in "$RESULTS_DIR"/out/crash-* "$RESULTS_DIR"/out/slow-* \
+         "$RESULTS_DIR"/out/oom-* "$RESULTS_DIR"/out/leak-* \
+         "$RESULTS_DIR"/out/timeout-*; do
+    [ -e "$f" ] && cp -f "$f" /out/
+done
+
+###############################################################################
+# Per-driver fuzzing statistics (recorded on SOL by the batch runner)
+###############################################################################
+
+overall_status=0
+if [ "$STATE" != "COMPLETED" ]; then
+    overall_status=1
+fi
+
+declare -a FUZZ_EXECUTIONS=()
+declare -a FUZZ_ELAPSED_MS=()
+declare -a FUZZ_EXEC_PER_SEC_PER_CORE=()
+declare -A R_STATUS=() R_EXEC=() R_START=() R_END=()
+
+PROJECT_TOTAL_EXECUTIONS=0
+PROJECT_TOTAL_ELAPSED_MS=0
+PROJECT_MEASURED_DRIVERS=0
+
+if [ -s "$RESULTS_DIR/results.tsv" ]; then
+    while IFS=$'\t' read -r idx drv status executions start_ns end_ns; do
+        R_STATUS[$idx]=$status
+        R_EXEC[$idx]=$executions
+        R_START[$idx]=$start_ns
+        R_END[$idx]=$end_ns
+    done < "$RESULTS_DIR/results.tsv"
+else
+    echo "WARNING: SOL produced no results.tsv (the job likely hit its walltime or failed early)."
+fi
+
+echo
+for (( i=0; i<NUM_DRIVERS; i++ )); do
+    driver="${DRIVERS[$i]}"
+
+    if [ -z "${R_STATUS[$i]+x}" ]; then
+        echo "WARNING: no result recorded for $driver (SOL ended before it finished)."
+        FUZZ_EXECUTIONS[$i]=0
+        FUZZ_ELAPSED_MS[$i]=1
+        FUZZ_EXEC_PER_SEC_PER_CORE[$i]="N/A"
+        overall_status=1
+        continue
+    fi
+
+    status="${R_STATUS[$i]}"
+    executions="${R_EXEC[$i]}"
+
+    elapsed_ms=$(( (R_END[$i] - R_START[$i]) / 1000000 ))
+    if (( elapsed_ms <= 0 )); then
+        elapsed_ms=1
+    fi
+
+    FUZZ_EXECUTIONS[$i]="$executions"
+    FUZZ_ELAPSED_MS[$i]="$elapsed_ms"
+
+    if (( executions > 0 )); then
+        exec_per_sec_per_core=$(awk -v e="$executions" -v ms="$elapsed_ms" -v c="$CORES_PER_DRIVER" \
+            'BEGIN { printf "%.2f", e / (ms / 1000.0) / c }')
+        PROJECT_TOTAL_EXECUTIONS=$((PROJECT_TOTAL_EXECUTIONS + executions))
+        PROJECT_TOTAL_ELAPSED_MS=$((PROJECT_TOTAL_ELAPSED_MS + elapsed_ms))
+        PROJECT_MEASURED_DRIVERS=$((PROJECT_MEASURED_DRIVERS + 1))
+    else
+        exec_per_sec_per_core="N/A"
+        echo "WARNING: Could not extract final execution count for $driver."
+        echo "  Retaining its LibFuzzer log for diagnosis: $RESULTS_DIR/stats/${driver//\//_}.log"
+    fi
+
+    FUZZ_EXEC_PER_SEC_PER_CORE[$i]="$exec_per_sec_per_core"
+
+    echo "Finished $driver"
+    echo "  executions: $executions"
+    echo "  elapsed:    $(awk -v ms="$elapsed_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }') s"
+    echo "  exec/s/core: $exec_per_sec_per_core"
+
+    if (( status != 0 && status != 124 )); then
+        echo " job failed for $driver with status $status."
+        overall_status=1
+    fi
+done
+
+if (( PROJECT_TOTAL_ELAPSED_MS > 0 )); then
+    # Duration-weighted aggregate executions/second/core across measured drivers.
+    PROJECT_EXEC_PER_SEC_PER_CORE=$(awk \
+        -v e="$PROJECT_TOTAL_EXECUTIONS" \
+        -v ms="$PROJECT_TOTAL_ELAPSED_MS" \
+        -v c="$CORES_PER_DRIVER" \
+        'BEGIN { printf "%.2f", e / (ms / 1000.0) / c }')
+else
+    PROJECT_EXEC_PER_SEC_PER_CORE="N/A"
+fi
+
+date '+%F %T' > "$JOB_DIR/RETRIEVED"
+
+if (( CLEAN_REMOTE == 1 )) && [ "$STATE" = "COMPLETED" ]; then
+    echo
+    echo "Removing remote job directory $REMOTE_JOB_DIR ..."
+    sol "rm -rf -- $RDIR_Q" || echo "WARNING: could not remove the remote job directory."
+fi
+
+###############################################################################
+# Mark the start of THIS coverage-generation invocation.
+###############################################################################
+
+COVERAGE_START_MARKER="/tmp/fuzz-dojo-coverage-start.$$"
+touch "$COVERAGE_START_MARKER"
+
+###############################################################################
+# Generate normal OSS-Fuzz coverage
+###############################################################################
+
+coverage
+COVERAGE_COMMAND_STATUS=$?
+
+if [ "$COVERAGE_COMMAND_STATUS" -ne 0 ]; then
+    echo "WARNING: coverage command returned status $COVERAGE_COMMAND_STATUS."
+fi
+
+###############################################################################
+# Generate one detailed LLVM coverage JSON containing coverage from ALL fuzz
+# targets/runs performed by the coverage command above.
+###############################################################################
+
+echo
+echo "Generating combined detailed LLVM coverage JSON..."
+
+LLVM_PROFDATA_BIN="${LLVM_PROFDATA:-$(command -v llvm-profdata 2>/dev/null)}"
+LLVM_COV_BIN="${LLVM_COV:-$(command -v llvm-cov 2>/dev/null)}"
+
+if [ -z "$LLVM_PROFDATA_BIN" ]; then
+    echo "WARNING: llvm-profdata could not be found."
+fi
+
+if [ -z "$LLVM_COV_BIN" ]; then
+    echo "WARNING: llvm-cov could not be found."
+fi
+
+###############################################################################
+# Discover the coverage profiles produced by OSS-Fuzz.
+#
+# Prefer the individual per-target profiles under /out/dumps.  Do NOT merge
+# /out/dumps/merged.profdata together with those files: merged.profdata already
+# contains their aggregate counts and including it again would double-count
+# coverage.  If no individual profiles exist, merged.profdata is used alone.
+###############################################################################
+
+PROFDATA_FILES=()
+
+if [ -d /out/dumps ]; then
+    while IFS= read -r -d '' profile; do
+        # combined-coverage.profdata is our output, never an input.
+        [ "$profile" = "$COMBINED_PROFDATA" ] && continue
+
+        # OSS-Fuzz merged.profdata already contains the individual profiles.
+        # Skip it while individual profiles are available.
+        [ "$(basename "$profile")" = "merged.profdata" ] && continue
+
+        PROFDATA_FILES+=("$profile")
+    done < <(
+        find /out/dumps \
+            -maxdepth 1 \
+            -type f \
+            -name '*.profdata' \
+            -print0 2>/dev/null
+    )
+fi
+
+# If OSS-Fuzz produced no individual profiles, use its pre-merged profile.
+if (( ${#PROFDATA_FILES[@]} == 0 )) && [ -s /out/dumps/merged.profdata ]; then
+    echo "No individual profdata files found; using /out/dumps/merged.profdata."
+    PROFDATA_FILES=("/out/dumps/merged.profdata")
+fi
+
+# Last-resort fallback for projects that place profiles somewhere else.
+if (( ${#PROFDATA_FILES[@]} == 0 )); then
+    echo "WARNING: No profdata found in /out/dumps; searching common coverage directories."
+
+    PROFILE_SEARCH_DIRS=()
+    for search_dir in /tmp /out /work /workspace; do
+        [ -d "$search_dir" ] && PROFILE_SEARCH_DIRS+=("$search_dir")
+    done
+
+    if (( ${#PROFILE_SEARCH_DIRS[@]} > 0 )); then
+        while IFS= read -r -d '' profile; do
+            [ "$profile" = "$COMBINED_PROFDATA" ] && continue
+            [ "$(basename "$profile")" = "merged.profdata" ] && continue
+            [[ "$(basename "$profile")" == combined-coverage.*.profdata ]] && continue
+            PROFDATA_FILES+=("$profile")
+        done < <(
+            find "${PROFILE_SEARCH_DIRS[@]}" \
+                -type f \
+                -name '*.profdata' \
+                -newer "$COVERAGE_START_MARKER" \
+                -print0 2>/dev/null
+        )
+    fi
+fi
+
+if (( ${#PROFDATA_FILES[@]} > 0 )); then
+    mapfile -t PROFDATA_FILES < <(
+        printf '%s\n' "${PROFDATA_FILES[@]}" | sort -u
+    )
+fi
+
+echo
+echo "Coverage profiles selected: ${#PROFDATA_FILES[@]}"
+for profile in "${PROFDATA_FILES[@]}"; do
+    echo "  $profile"
+done
+
+###############################################################################
+# Gather real coverage object files.
+#
+# Some OSS-Fuzz targets are executable wrapper scripts, e.g.
+#   /out/libpng_read_fuzzer@nalloc
+# Such wrappers are valid run_fuzzer targets but are NOT ELF/Mach-O binaries
+# and must never be passed to llvm-cov as -object inputs.
+###############################################################################
+
+is_coverage_object() {
+    local candidate="$1"
+
+    [ -f "$candidate" ] || return 1
+
+    if command -v readelf >/dev/null 2>&1; then
+        readelf -h "$candidate" >/dev/null 2>&1 && return 0
+    fi
+
+    if command -v file >/dev/null 2>&1; then
+        file -b "$candidate" 2>/dev/null | grep -Eq 'ELF|Mach-O' && return 0
+    fi
+
+    return 1
+}
+
+COVERAGE_OBJECTS=()
+
+for driver in "${DRIVERS[@]}"; do
+    candidate="/out/$driver"
+
+    if is_coverage_object "$candidate"; then
+        COVERAGE_OBJECTS+=("$candidate")
+        continue
+    fi
+
+    if [ -f "$candidate" ]; then
+        echo "Skipping non-object fuzz target for llvm-cov: $candidate"
+    else
+        echo "WARNING: coverage target $candidate was not found."
+    fi
+
+    # OSS-Fuzz can create variant wrappers such as fuzzer@nalloc.  Their
+    # profile belongs to the underlying fuzz binary before the @ suffix.
+    if [[ "$driver" == *@* ]]; then
+        base_driver="${driver%%@*}"
+        base_candidate="/out/$base_driver"
+
+        if is_coverage_object "$base_candidate"; then
+            echo "  Using underlying coverage object: $base_candidate"
+            COVERAGE_OBJECTS+=("$base_candidate")
+        fi
+    fi
+done
+
+# Include instrumented shared libraries, but only when they are actual object
+# files that llvm-cov can load.
+while IFS= read -r -d '' library; do
+    if is_coverage_object "$library"; then
+        COVERAGE_OBJECTS+=("$library")
+    fi
+done < <(
+    find /out \
+        -maxdepth 2 \
+        -type f \
+        \( -name '*.so' -o -name '*.so.*' \) \
+        -print0 2>/dev/null
+)
+
+if (( ${#COVERAGE_OBJECTS[@]} > 0 )); then
+    mapfile -t COVERAGE_OBJECTS < <(
+        printf '%s\n' "${COVERAGE_OBJECTS[@]}" | sort -u
+    )
+fi
+
+echo
+echo "Valid LLVM coverage objects: ${#COVERAGE_OBJECTS[@]}"
+for coverage_object in "${COVERAGE_OBJECTS[@]}"; do
+    echo "  $coverage_object"
+done
+
+###############################################################################
+# Merge all profiles and export detailed coverage JSON.
+###############################################################################
+
+COMBINED_COVERAGE_OK=0
+
+if [ -n "$LLVM_PROFDATA_BIN" ] &&
+   [ -n "$LLVM_COV_BIN" ] &&
+   (( ${#PROFDATA_FILES[@]} > 0 )) &&
+   (( ${#COVERAGE_OBJECTS[@]} > 0 )); then
+
+    TMP_COMBINED_PROFDATA="/tmp/combined-coverage.$$.profdata"
+    TMP_COMBINED_JSON="/tmp/combined-coverage.$$.json"
+
+    rm -f "$TMP_COMBINED_PROFDATA" "$TMP_COMBINED_JSON"
+
+    echo
+    echo "Merging ${#PROFDATA_FILES[@]} coverage profiles..."
+
+    "$LLVM_PROFDATA_BIN" merge \
+        -sparse \
+        "${PROFDATA_FILES[@]}" \
+        -o "$TMP_COMBINED_PROFDATA"
+
+    MERGE_STATUS=$?
+
+    if [ "$MERGE_STATUS" -eq 0 ] && [ -s "$TMP_COMBINED_PROFDATA" ]; then
+        echo
+        echo "Merged profile generated successfully."
+        echo "Coverage objects: ${#COVERAGE_OBJECTS[@]}"
+
+        for coverage_object in "${COVERAGE_OBJECTS[@]}"; do
+            echo "  $coverage_object"
+        done
+
+        PRIMARY_COVERAGE_OBJECT="${COVERAGE_OBJECTS[0]}"
+        LLVM_COV_OBJECT_ARGS=()
+
+        if (( ${#COVERAGE_OBJECTS[@]} > 1 )); then
+            for coverage_object in "${COVERAGE_OBJECTS[@]:1}"; do
+                LLVM_COV_OBJECT_ARGS+=("-object=$coverage_object")
+            done
+        fi
+
+        echo
+        echo "Exporting combined detailed LLVM coverage JSON..."
+
+        "$LLVM_COV_BIN" export \
+            -instr-profile="$TMP_COMBINED_PROFDATA" \
+            "$PRIMARY_COVERAGE_OBJECT" \
+            "${LLVM_COV_OBJECT_ARGS[@]}" \
+            > "$TMP_COMBINED_JSON"
+
+        LLVM_COV_STATUS=$?
+
+        if [ "$LLVM_COV_STATUS" -eq 0 ] && [ -s "$TMP_COMBINED_JSON" ]; then
+            mv "$TMP_COMBINED_PROFDATA" "$COMBINED_PROFDATA"
+            mv "$TMP_COMBINED_JSON" "$COMBINED_COVERAGE_JSON"
+            COMBINED_COVERAGE_OK=1
+
+            echo
+            echo "Combined detailed LLVM coverage generated successfully:"
+            echo "  $COMBINED_PROFDATA"
+            echo "  $COMBINED_COVERAGE_JSON"
+        else
+            echo
+            echo "WARNING: llvm-cov export failed with status $LLVM_COV_STATUS."
+            echo "Previous combined coverage files, if any, were retained."
+            rm -f "$TMP_COMBINED_PROFDATA" "$TMP_COMBINED_JSON"
+        fi
+    else
+        echo
+        echo "WARNING: llvm-profdata merge failed with status $MERGE_STATUS."
+        echo "Previous combined coverage files, if any, were retained."
+        rm -f "$TMP_COMBINED_PROFDATA" "$TMP_COMBINED_JSON"
+    fi
+else
+    echo
+    echo "WARNING: Combined detailed coverage could not be generated."
+
+    if (( ${#PROFDATA_FILES[@]} == 0 )); then
+        echo "  Reason: no .profdata files were found."
+    fi
+
+    if (( ${#COVERAGE_OBJECTS[@]} == 0 )); then
+        echo "  Reason: no coverage-built fuzz target binaries were found."
+    fi
+fi
+
+rm -f "$COVERAGE_START_MARKER"
+
+###############################################################################
+# Previous/current LOC report
+###############################################################################
+
+mkdir -p /tmp
+chmod 1777 /tmp 2>/dev/null || true
+
+touch /tmp/loc
+
+if [ -s /tmp/loc ]; then
+    echo "Previous LOC report:"
+    cat /tmp/loc
+    echo "Current LOC report:"
+fi
+
+: > /tmp/loc
+
+# From this point forward, mirror all stdout and stderr to the terminal while
+# appending it to /tmp/loc. This captures output from this script and from every
+# command it invokes without requiring individual >> /tmp/loc redirects.
+exec > >(tee -a /tmp/loc) 2>&1
+
+###############################################################################
+# Generate call-tree execution-density report if the script is installed.
+###############################################################################
+
+if [ -f "$CALLTREE_BITMAP_SCRIPT" ]; then
+    echo
+    echo "Generating call-tree execution-density report..."
+    echo "Bitmap scale: ${CALLTREE_BITMAP_CELLS} terminal cells"
+
+    # calltree_bmp.py currently uses a fixed 120-cell bitmap width. Create a
+    # temporary in-memory-equivalent copy with that width changed to the desired
+    # value, leaving the installed script untouched. Whole-word 120 literals are
+    # replaced because the bitmap script's 120 value is its display-width cap.
+    CALLTREE_BITMAP_TMP="/tmp/calltree_bmp.${CALLTREE_BITMAP_CELLS}.$$.py"
+    python3 - "$CALLTREE_BITMAP_SCRIPT" "$CALLTREE_BITMAP_TMP" "$CALLTREE_BITMAP_CELLS" <<'PY_BITMAP_PATCH'
+import re
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+width = sys.argv[3]
+text = src.read_text()
+patched, count = re.subn(r'(?<![0-9])120(?![0-9])', width, text)
+if count == 0:
+    print("WARNING: no standalone 120-cell bitmap width was found; using the original script.", file=sys.stderr)
+    sys.exit(2)
+dst.write_text(patched)
+print(f"Patched {count} standalone 120 literal(s) to {width} for this bitmap run.", file=sys.stderr)
+PY_BITMAP_PATCH
+    PATCH_STATUS=$?
+
+    if [ "$PATCH_STATUS" -eq 0 ] && [ -s "$CALLTREE_BITMAP_TMP" ]; then
+        python3 "$CALLTREE_BITMAP_TMP"
+        BITMAP_STATUS=$?
+        rm -f "$CALLTREE_BITMAP_TMP"
+    else
+        rm -f "$CALLTREE_BITMAP_TMP"
+        echo "WARNING: Could not apply the ${CALLTREE_BITMAP_CELLS}-cell bitmap override; running the installed script unchanged."
+        python3 "$CALLTREE_BITMAP_SCRIPT"
+        BITMAP_STATUS=$?
+    fi
+
+    if [ "$BITMAP_STATUS" -ne 0 ]; then
+        echo "WARNING: call-tree execution-density report returned status $BITMAP_STATUS."
+    fi
+else
+    echo
+    echo "WARNING: $CALLTREE_BITMAP_SCRIPT was not found."
+    echo "Skipping call-tree execution-density report."
+fi
+
+###############################################################################
+# Copy target reports
+###############################################################################
+
+mkdir -p /out/report
+
+for f in /out/report_target/*; do
+    [ -e "$f" ] || continue
+    cp -r "$f" "/out/report/$(basename "$f")"
+done
+
+###############################################################################
+# Crash notification
+###############################################################################
+
+if compgen -G "/out/crash*" > /dev/null; then
+    echo
+    echo "Crashes detected within the /out directory!"
+    echo
+fi
+
+echo
+
+###############################################################################
+# Per-driver LOC
+###############################################################################
+
+for driver in "${DRIVERS[@]}"; do
+    echo "$driver"
+    /usr/local/sbin/loc-calc "$driver"
+    echo
+done
+
+###############################################################################
+# Total LOC / coverage
+###############################################################################
+
+echo "Total"
+/usr/local/sbin/loc-calc
+COVERAGE=$?
+
+###############################################################################
+# Additional reporting
+###############################################################################
+
+/usr/local/sbin/announce "$INITIAL" "$COVERAGE" "$TARGET"
+/usr/bin/python3 /usr/local/sbin/count_fuzz_apis.py
+
+###############################################################################
+# Execution-throughput report
+###############################################################################
+
+{
+    echo
+    echo "Execution Throughput"
+    echo "===================="
+
+    for i in "${!DRIVERS[@]}"; do
+        driver="${DRIVERS[$i]}"
+        executions="${FUZZ_EXECUTIONS[$i]}"
+        elapsed_ms="${FUZZ_ELAPSED_MS[$i]}"
+        exec_per_sec_per_core="${FUZZ_EXEC_PER_SEC_PER_CORE[$i]}"
+        elapsed_sec=$(awk -v ms="$elapsed_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }')
+
+        echo "$driver"
+        echo "  executions:       $executions"
+        echo "  duration_sec:     $elapsed_sec"
+        echo "  exec_per_sec_per_core: $exec_per_sec_per_core"
+        echo
+    done
+
+    echo "PROJECT AGGREGATE"
+    echo "  drivers_total:    $NUM_DRIVERS"
+    echo "  drivers_measured: $PROJECT_MEASURED_DRIVERS"
+    echo "  executions:       $PROJECT_TOTAL_EXECUTIONS"
+    echo "  fuzz_time_sec:    $(awk -v ms="$PROJECT_TOTAL_ELAPSED_MS" 'BEGIN { printf "%.3f", ms / 1000.0 }')"
+    echo "  cores_per_driver: $CORES_PER_DRIVER"
+    echo "  avg_exec_per_sec_per_core: $PROJECT_EXEC_PER_SEC_PER_CORE"
+
+    if (( PROJECT_MEASURED_DRIVERS != NUM_DRIVERS )); then
+        echo "  warning: aggregate excludes drivers whose final execution count could not be extracted"
+    fi
+}
+
+
+###############################################################################
+# Save LOC log
+###############################################################################
+
+mkdir -p /home/hacker/.log
+
+cp -p /tmp/loc \
+    "/home/hacker/.log/$(TZ=US/Arizona date +"%F--%H-%M-%S")-loc.txt"
+
+###############################################################################
+# Coverage success condition
+###############################################################################
+
+if [ "$COVERAGE" -ge "$TARGET" ] && [ "$COVERAGE" -le 100 ]; then
+    echo
+    echo "Congratulations! Additional code coverage detected!"
+    cat /flag
+    echo
+fi
+
+###############################################################################
+# Ownership
+###############################################################################
+
+chown -hR hacker:hacker \
+    /home/hacker/fuzz-dojo \
+    /home/hacker/.log \
+    /out \
+    /tmp/fuzzerLogFile-combined.data \
+    /tmp/combined-coverage.json \
+    /tmp/combined-coverage.profdata \
+    /tmp/.source-hash 2>/dev/null || true
+
+###############################################################################
+# Final status
+###############################################################################
+
+# Remove the temporary statistics directory if all raw logs were consumed.
+rmdir "$FUZZ_STATS_DIR" 2>/dev/null || true
+
+if (( overall_status != 0 )); then
+    echo "One or more jobs failed."
+    exit 1
+fi
