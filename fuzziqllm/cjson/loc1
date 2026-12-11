@@ -23,7 +23,7 @@ SOL_QOS="${SOL_QOS:-}"                    # empty = public (long if >7 days)
 SOL_ACCOUNT="${SOL_ACCOUNT:-}"            # only needed if you have several accounts
 SOL_MEM="${SOL_MEM:-}"                    # e.g. 128G; empty = cluster default
 SOL_REMOTE_BASE="${SOL_REMOTE_BASE:-}"    # empty = $SCRATCH, /scratch/$USER, or $HOME
-SOL_SIF="${SOL_SIF:-}"                    # optional apptainer image to run drivers in
+SOL_SIF="${SOL_SIF-/scratch/swirsz/fuzziq/images/oss-fuzz.sif}"   # apptainer image the drivers run in (SOL_SIF= disables)
 SUBMIT_EARLY="${SUBMIT_EARLY:-0}"         # 1 = submit right after the sanitizer build
 JOB_ROOT="${JOB_ROOT:-/home/hacker/.sol-jobs}"
 BUILD_KEY='jc#Jp504xXGDrVH'
@@ -180,7 +180,7 @@ fi
 # for the configured time.
 ###############################################################################
 
-FUZZ_TIME=30
+FUZZ_TIME=240
 CORES_PER_DRIVER=${CORES_PER_DRIVER:-1}
 
 # Optional fuzz time. A positive integer immediately following the optional
@@ -222,6 +222,11 @@ SOL_NODE=$(sol 'hostname') || die "cannot reach SOL with key $SOL_KEY"
 echo "  connected to $SOL_NODE"
 
 sol 'command -v sbatch >/dev/null 2>&1' || die "sbatch not found on SOL"
+
+if [ -n "$SOL_SIF" ]; then
+    sol "test -r $(printf '%q' "$SOL_SIF")" || die "apptainer image not readable on SOL: $SOL_SIF (set SOL_SIF= to run natively)"
+    echo "  container image: $SOL_SIF"
+fi
 
 if [ -z "$SOL_REMOTE_BASE" ]; then
     SOL_REMOTE_BASE=$(sol 'd=${SCRATCH:-/scratch/$USER}; if [ -d "$d" ] && [ -w "$d" ]; then echo "$d"; else echo "$HOME"; fi') \
@@ -454,6 +459,14 @@ if [ -n "${SOL_SIF:-}" ]; then
     fi
 fi
 
+# Prefer the image's own run_fuzzer; else the one shipped by loc1; else run directly.
+RF=""
+if [ ${#RUNNER[@]} -gt 0 ] && "${RUNNER[@]}" bash -c 'command -v run_fuzzer' >/dev/null 2>&1; then
+    RF=run_fuzzer
+elif [ -x "$BIN/run_fuzzer" ]; then
+    RF="$C_BIN/run_fuzzer"
+fi
+
 NUM_DRIVERS=${#DRIVERS[@]}
 
 echo "node:        $(hostname)"
@@ -461,7 +474,7 @@ echo "cpus:        ${SLURM_CPUS_PER_TASK:-unknown}"
 echo "drivers:     $NUM_DRIVERS (max $MAX_CONCURRENT_DRIVERS concurrent)"
 echo "fuzz time:   ${FUZZ_TIME}s, ${CORES_PER_DRIVER} core(s) per driver"
 echo "sanitizer:   ${SANITIZER:-unknown}"
-echo "runner:      $([ -x "$BIN/run_fuzzer" ] && echo run_fuzzer || echo direct)${SOL_SIF:+ (apptainer: $SOL_SIF)}"
+echo "runner:      ${RF:-direct}${SOL_SIF:+ (apptainer: $SOL_SIF)}"
 echo
 
 run_driver() {
@@ -479,8 +492,8 @@ run_driver() {
           "-workers=$CORES_PER_DRIVER"
           "-jobs=$CORES_PER_DRIVER")
 
-    if [ -x "$BIN/run_fuzzer" ]; then
-        full=("$C_BIN/run_fuzzer" "$driver" "${args[@]}")
+    if [ -n "$RF" ]; then
+        full=("$RF" "$driver" "${args[@]}")
     else
         full=("$C_OUT/$driver" "${args[@]}" "$C_CORPUS/$driver")
     fi
