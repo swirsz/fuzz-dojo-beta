@@ -27,6 +27,10 @@ if [ ! -d "/src-orig" ]; then
 #----------------------------------------------------------------------
     build-cleanup
 fi
+
+export AR=llvm-ar NM=llvm-nm RANLIB=llvm-ranlib
+export CFLAGS="$CFLAGS -gdwarf-4" CXXFLAGS="$CXXFLAGS -gdwarf-4"
+
 build-srcfolders
 mv /src-$LABEL /src
 
